@@ -3,7 +3,6 @@ module MCP
 open System.IO
 open FSharp.Json
 open ModelContextProtocol.Client
-open ModelContextProtocol.Protocol.Transport
 open System.Threading.Tasks
 open System.Collections.Generic
 open Spectre
@@ -66,10 +65,10 @@ let createClients (config: JarvisMcpServers) =
     |> Task.WhenAll
 
 let listTools (mcpClients: (string * string array * IMcpClient) array) =
-    let (names, excluded, clients) = mcpClients |> Array.unzip3
+    let names, excluded, clients = mcpClients |> Array.unzip3
 
     task {
-        let! elements = task { return! clients |> Array.map (_.ListToolsAsync()) |> Task.WhenAll }
+        let! elements = task { return! clients |> Array.map _.ListToolsAsync() |> Array.map (fun y -> y.AsTask()) |> Task.WhenAll }
 
         return
             elements

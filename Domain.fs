@@ -124,7 +124,6 @@ type Event =
 type ParseContext = {
     Response: ChatContent
     Tool: ToolContentBlock option * string
-    QdrantToolCallCountInt: int
 }
 
 type ParseStatus =

@@ -158,6 +158,7 @@ let httpRequest payload =
     request.Content <- payload
     request.Headers.Add("x-api-key", key)
     request.Headers.Add("anthropic-version", "2023-06-01")
+    request.Headers.Add("anthropic-beta", "token-efficient-tools-2025-02-19")
     payload.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
     request
 

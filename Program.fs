@@ -15,7 +15,6 @@ open Spectre.Console
 open FSharp.Json
 open Anthropic
 open ModelContextProtocol.Client
-open ModelContextProtocol.Protocol.Transport
 open Microsoft.Extensions.AI
 
 // Define types for API request and response
@@ -102,9 +101,6 @@ let ask llm state : ChatContent =
                             // printfn "%A" acc
                             // printfn ""
 
-                            // if acc.RestartRenderer then
-                            //     proc.Start() |> ignore
-
                             match content with
                             | ReceivedResponse res ->
                                 do! stdin.WriteAsync(content.Serialize None (Some res)) |> Async.AwaitTask
@@ -128,108 +124,108 @@ let ask llm state : ChatContent =
 
                                 return { acc with Tool = toolUpdated }
                             | CallTool ->
-                                if acc.QdrantToolCallCountInt >= MAX_QDRANT_CALLS then
-                                      // Skip tool execution, return text response
-                                    let errorMsg = $"[Max tool calls ({MAX_QDRANT_CALLS}) reached]"
-                                    return { acc with
-                                               Response = ChatContent.Text errorMsg
-                                               QdrantToolCallCountInt = acc.QdrantToolCallCountInt + 1 }
-                                else
-                                    let latestTextOutput =
-                                        acc.Response
-                                        |> function
-                                            | Text t -> t
-                                            | _ -> ""
+                                let latestTextOutput =
+                                    acc.Response
+                                    |> function
+                                        | Text t -> t
+                                        | _ -> ""
 
-                                    let _tool, schema = acc.Tool
+                                let _tool, toolInputs = acc.Tool
 
-                                    match _tool with
-                                    | Some tool ->
-                                        let client =
-                                            state.McpServerTools
-                                            |> Array.collect (fun x -> x |> Array.filter (fun y -> y.Name = tool.name))
-                                            |> Array.tryHead
+                                match _tool with
+                                | Some tool ->
+                                    let toolClient =
+                                        state.McpServerTools
+                                        |> Array.collect (fun x -> x |> Array.filter (fun y -> y.Name = tool.name))
+                                        |> Array.tryHead
 
-                                        match client with
-                                        | Some x ->
-                                            let schemaProcessed = if String.IsNullOrEmpty schema then "{}" else schema.Trim()
+                                    match toolClient with
+                                    | Some x ->
+                                        let toolInputsProcessed = if String.IsNullOrEmpty toolInputs then "{}" else toolInputs.Trim()
+                                        let toolInputsDict =
+                                            toolInputsProcessed
+                                            |> JsonSerializer.Deserialize<Dictionary<string, obj>>
 
-                                            // Try to correctly parse the schema JSON
-                                            let! outcome =
-                                                async {
-                                                    try
-                                                        let schemaDict =
-                                                            schemaProcessed
-                                                            |> JsonSerializer.Deserialize<Dictionary<string, obj>>
+                                        // Try to correctly parse the tool input JSON
+                                        let! outcome =
+                                            async {
+                                                try
 
-                                                        let functionArgs = AIFunctionArguments(schemaDict)
+                                                    let functionArgs = AIFunctionArguments(toolInputsDict)
 
-                                                        let! result =
-                                                            x.InvokeAsync(functionArgs).AsTask() |> Async.AwaitTask
+                                                    let! result =
+                                                        x.InvokeAsync(functionArgs).AsTask() |> Async.AwaitTask
 
-                                                        // Direct access to response content without double serialization
-                                                        let output = result
+                                                    // Extract just the text content safely
+                                                    let outcome =
+                                                        try
+                                                            let output =
+                                                                result
+                                                                |> JsonSerializer.Serialize
+                                                                |> JsonSerializer.Deserialize<ModelContextProtocol.Protocol.CallToolResult>
 
-                                                        // Extract just the text content safely
-                                                        let outcome =
-                                                            try
-                                                                let output =
-                                                                    result
-                                                                    |> JsonSerializer.Serialize
-                                                                    |> JsonSerializer.Deserialize<
-                                                                        ModelContextProtocol.Protocol.Types.CallToolResponse
-                                                                        >
+                                                            let contentText =
+                                                                if output.Content.Count > 0 then
+                                                                    let firstContent = output.Content.Item 0
+                                                                    match firstContent.Type with
+                                                                    | "text" ->
+                                                                        match firstContent with
+                                                                        | :? ModelContextProtocol.Protocol.TextContentBlock as textBlock ->
+                                                                            textBlock.Text
+                                                                        | _ ->
+                                                                            result |> JsonSerializer.Serialize
+                                                                    | _ ->
+                                                                        result |> JsonSerializer.Serialize
+                                                                else
+                                                                    result |> JsonSerializer.Serialize
 
-                                                                Some (output.Content.Item 0).Text
-                                                            with _ ->
-                                                                // Fallback if content structure is unexpected
-                                                                printfn "Error processing tool response"
-                                                                None
+                                                            Some contentText
+                                                        with ex ->
+                                                            printfn "Error processing tool response: %s" ex.Message
+                                                            Some (result |> JsonSerializer.Serialize)
 
-                                                        return outcome
-                                                    with ex ->
-                                                        // Handle schema parsing errors
-                                                        printfn "Error parsing tool schema: %s" ex.Message
-                                                        return None
-                                                }
+                                                    return outcome
+                                                with ex ->
+                                                    // Handle schema parsing errors
+                                                    printfn "Error parsing tool schema: %s" ex.Message
+                                                    return None
+                                            }
 
-                                            let toolResponseUser =
-                                                { ``type`` = tool.``type``
-                                                  tool_use_id = tool.id
-                                                  content = outcome }
+                                        let toolResponseUser =
+                                            { ``type`` = "tool_result"
+                                              tool_use_id = tool.id
+                                              content = outcome }
 
-                                            let printToolCall =
-                                                Event.ReceivedResponse $"\n> [{tool.name}] called w/ ```{schemaProcessed}```"
-                                            do!
-                                                stdin.WriteAsync(
-                                                    printToolCall.Serialize
-                                                        None
-                                                        None
-                                                )
-                                                |> Async.AwaitTask
-                                            do!
-                                                stdin.WriteAsync(
-                                                    content.Serialize
-                                                        (Some tool.name)
-                                                        None
-                                                )
-                                                |> Async.AwaitTask
+                                        let printToolCall =
+                                            Event.ReceivedResponse $"\n> [{tool.name}] called w/ ```{toolInputsProcessed}```"
+                                        do!
+                                            stdin.WriteAsync(
+                                                printToolCall.Serialize
+                                                    None
+                                                    None
+                                            )
+                                            |> Async.AwaitTask
+                                        do!
+                                            stdin.WriteAsync(
+                                                content.Serialize
+                                                    (Some tool.name)
+                                                    None
+                                            )
+                                            |> Async.AwaitTask
 
-                                            do! stdin.FlushAsync() |> Async.AwaitTask
+                                        do! stdin.FlushAsync() |> Async.AwaitTask
 
-                                            return
-                                                { acc with
-                                                    Tool = None, ""
-                                                    QdrantToolCallCountInt = acc.QdrantToolCallCountInt + 1
-                                                    Response =
-                                                        JarvisToolResponse.Create schema latestTextOutput tool
-                                                        |> (fun x -> Some x, Some toolResponseUser)
-                                                        |> ChatContent.Tool }
-                                        | None -> return acc
+                                        return
+                                            { acc with
+                                                Tool = None, ""
+                                                Response =
+                                                    JarvisToolResponse.Create toolInputs latestTextOutput { tool with input = toolInputsDict }
+                                                    |> (fun x -> Some x, Some toolResponseUser)
+                                                    |> ChatContent.Tool }
                                     | None -> return acc
+                                | None -> return acc
                         })
                     { Response = ChatContent.Text ""
-                      QdrantToolCallCountInt = 0
                       Tool = None, "" }
 
             stdin.Close()
@@ -260,116 +256,6 @@ let rec chat (state: State) (llm: LLM) =
                 match input with
                 | "/exit"
                 | "/quit" -> { state with Message = Quit }
-                // | "/retain" ->
-                //     printfn "Generating summary of chat history..."
-
-                //     try
-                //         let content = state.Conversation |> Json.serialize
-
-                //         if String.IsNullOrEmpty content then
-                //             printfn "No conversation history to summarize."
-                //             state
-                //         else
-
-                //             // Create direct API request to Anthropic
-                //             let client = new HttpClient()
-
-                //             // Prepare the payload
-                //             let apiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY")
-
-                //             let systemPrompt =
-                //                 "Write 5 concise bullet points rich in information that describe any design decisions, insights uncovered, errors and issues encountered from the chat history that would be useful for future reference. Things like: 'I need to bare in mind X' or 'Key points to consider are X' or 'As a result of X then Y'. Notes that will help me in the future keep on top of how things morphozises over time"
-
-                //             // Create the request payload
-                //             let payload =
-                //                 { Model = "claude-3-5-sonnet-20241022"
-                //                   MaxTokens = 1024
-                //                   Messages = [| { role = "user"; content = content } |]
-                //                   System = systemPrompt
-                //                   Stream = false }
-
-                //             let config = JsonConfig.create (jsonFieldNaming = Json.snakeCase)
-                //             let payloadJson = Json.serializeEx config payload
-                //             let content = new StringContent(payloadJson, Encoding.UTF8, "application/json")
-
-                //             // Create request
-                //             let request = new HttpRequestMessage()
-                //             request.Method <- HttpMethod.Post
-                //             request.RequestUri <- Uri("https://api.anthropic.com/v1/messages")
-                //             request.Content <- content
-                //             request.Headers.Add("x-api-key", apiKey)
-                //             request.Headers.Add("anthropic-version", "2023-06-01")
-
-                //             // Execute request
-                //             let exec =
-                //                 async {
-                //                     try
-                //                         // Print request payload for debugging
-                //                         printfn "Debug - Request payload: %s" payloadJson
-
-                //                         use! response = client.SendAsync(request) |> Async.AwaitTask
-
-                //                         // Get response body even if status code indicates failure
-                //                         let! responseBody = response.Content.ReadAsStringAsync() |> Async.AwaitTask
-
-                //                         printfn
-                //                             "Debug - Status code: %d %s"
-                //                             (int response.StatusCode)
-                //                             (response.StatusCode.ToString())
-
-                //                         printfn "Debug - Raw response: %s" responseBody
-
-                //                         // Check status code after logging response
-                //                         response.EnsureSuccessStatusCode() |> ignore
-
-                //                         // Parse the response
-                //                         let deserializeOptions =
-                //                             JsonSerializerOptions(PropertyNameCaseInsensitive = true)
-
-                //                         let result =
-                //                             JsonSerializer.Deserialize<ClaudeResponse>(responseBody, deserializeOptions)
-
-                //                         return Ok result
-                //                     with ex ->
-                //                         return Error ex
-                //                 }
-
-                //             match exec |> await with
-                //             | Ok result ->
-                //                 try
-                //                     let textContent = result.Content |> Array.tryFind (fun c -> c.Type = "text")
-
-                //                     match textContent with
-                //                     | Some content ->
-                //                         let summary = content.Text
-                //                         printfn "\nSummary of chat history:"
-                //                         printfn "%s" summary
-
-                //                         // Append to CLAUDE.md file
-                //                         try
-                //                             let contentToWrite = sprintf "\n(%s)\n" summary
-
-                //                             let claudeFilePath =
-                //                                 Path.Combine(Directory.GetCurrentDirectory(), "CLAUDE.md")
-
-                //                             // Check if file exists, create if not
-                //                             if not (File.Exists(claudeFilePath)) then
-                //                                 File.WriteAllText(claudeFilePath, "# Jarvis Chat Summaries\n")
-
-                //                             // Append the content
-                //                             File.AppendAllText(claudeFilePath, contentToWrite)
-                //                             printfn "Summary appended to CLAUDE.md"
-                //                         with ex ->
-                //                             printfn "Error writing to file: %s" ex.Message
-                //                     | None -> printfn "No text content found in response."
-                //                 with ex ->
-                //                     printfn "Error parsing response: %s" ex.Message
-                //             | Error ex -> printfn "API call failed: %s" ex.Message
-
-                //             state
-                //     with ex ->
-                //         printfn "Error generating summary: %s" ex.Message
-                //         state
                 | "/end" ->
                     { state with
                         Message = "" |> ChatContent.Text |> Explicit |> Jarvis
