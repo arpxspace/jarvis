@@ -52,6 +52,8 @@ module UI =
 
         state
 
+let MAX_QDRANT_CALLS = 1
+
 let await f = f |> Async.RunSynchronously
 
 let withNewChat (msg: Domain.Message) (convo: Conversation) =
@@ -122,106 +124,112 @@ let ask llm state : ChatContent =
 
                                 do! stdin.WriteAsync(content.Serialize (Some toolName) None) |> Async.AwaitTask
                                 do! stdin.FlushAsync() |> Async.AwaitTask
-
-                                // Safely append schema parts - trim to avoid malformed JSON
-                                let cleanPartial = partial.Trim()
-                                let toolUpdated = (fst acc.Tool, snd acc.Tool + cleanPartial)
+                                let toolUpdated = fst acc.Tool, snd acc.Tool + partial
 
                                 return { acc with Tool = toolUpdated }
                             | CallTool ->
-                                let latestTextOutput =
-                                    acc.Response
-                                    |> function
-                                        | Text t -> t
-                                        | _ -> ""
+                                if acc.QdrantToolCallCountInt >= MAX_QDRANT_CALLS then
+                                      // Skip tool execution, return text response
+                                    let errorMsg = $"[Max tool calls ({MAX_QDRANT_CALLS}) reached]"
+                                    return { acc with
+                                               Response = ChatContent.Text errorMsg
+                                               QdrantToolCallCountInt = acc.QdrantToolCallCountInt + 1 }
+                                else
+                                    let latestTextOutput =
+                                        acc.Response
+                                        |> function
+                                            | Text t -> t
+                                            | _ -> ""
 
-                                let (_tool, schema) = acc.Tool
+                                    let _tool, schema = acc.Tool
 
-                                match _tool with
-                                | Some tool ->
-                                    let client =
-                                        state.McpServerTools
-                                        |> Array.collect (fun x -> x |> Array.filter (fun y -> y.Name = tool.name))
-                                        |> Array.tryHead
+                                    match _tool with
+                                    | Some tool ->
+                                        let client =
+                                            state.McpServerTools
+                                            |> Array.collect (fun x -> x |> Array.filter (fun y -> y.Name = tool.name))
+                                            |> Array.tryHead
 
-                                    match client with
-                                    | Some x ->
-                                        let schemaProcessed = if String.IsNullOrEmpty schema then "{}" else schema
+                                        match client with
+                                        | Some x ->
+                                            let schemaProcessed = if String.IsNullOrEmpty schema then "{}" else schema.Trim()
 
-                                        // Try to correctly parse the schema JSON
-                                        let! outcome =
-                                            async {
-                                                try
-                                                    let schemaDict =
-                                                        schemaProcessed
-                                                        |> JsonSerializer.Deserialize<Dictionary<string, obj>>
+                                            // Try to correctly parse the schema JSON
+                                            let! outcome =
+                                                async {
+                                                    try
+                                                        let schemaDict =
+                                                            schemaProcessed
+                                                            |> JsonSerializer.Deserialize<Dictionary<string, obj>>
 
-                                                    let functionArgs = AIFunctionArguments(schemaDict)
+                                                        let functionArgs = AIFunctionArguments(schemaDict)
 
-                                                    let! result =
-                                                        x.InvokeAsync(functionArgs).AsTask() |> Async.AwaitTask
+                                                        let! result =
+                                                            x.InvokeAsync(functionArgs).AsTask() |> Async.AwaitTask
 
-                                                    // Direct access to response content without double serialization
-                                                    let output = result
+                                                        // Direct access to response content without double serialization
+                                                        let output = result
 
-                                                    // Extract just the text content safely
-                                                    let outcome =
-                                                        try
-                                                            let output =
-                                                                result
-                                                                |> JsonSerializer.Serialize
-                                                                |> JsonSerializer.Deserialize<
-                                                                    ModelContextProtocol.Protocol.Types.CallToolResponse
-                                                                    >
+                                                        // Extract just the text content safely
+                                                        let outcome =
+                                                            try
+                                                                let output =
+                                                                    result
+                                                                    |> JsonSerializer.Serialize
+                                                                    |> JsonSerializer.Deserialize<
+                                                                        ModelContextProtocol.Protocol.Types.CallToolResponse
+                                                                        >
 
-                                                            Some (output.Content.Item 0).Text
-                                                        with _ ->
-                                                            // Fallback if content structure is unexpected
-                                                            printfn "Error processing tool response"
-                                                            None
+                                                                Some (output.Content.Item 0).Text
+                                                            with _ ->
+                                                                // Fallback if content structure is unexpected
+                                                                printfn "Error processing tool response"
+                                                                None
 
-                                                    return outcome
-                                                with ex ->
-                                                    // Handle schema parsing errors
-                                                    printfn "Error parsing tool schema: %s" ex.Message
-                                                    return None
-                                            }
+                                                        return outcome
+                                                    with ex ->
+                                                        // Handle schema parsing errors
+                                                        printfn "Error parsing tool schema: %s" ex.Message
+                                                        return None
+                                                }
 
-                                        let toolResponseUser =
-                                            { ``type`` = tool.``type``
-                                              tool_use_id = tool.id
-                                              content = outcome }
+                                            let toolResponseUser =
+                                                { ``type`` = tool.``type``
+                                                  tool_use_id = tool.id
+                                                  content = outcome }
 
-                                        let printToolCall =
-                                            Event.ReceivedResponse $"\n> [{tool.name}] called w/ ```{schemaProcessed}```"
-                                        do!
-                                            stdin.WriteAsync(
-                                                printToolCall.Serialize
-                                                    None
-                                                    None
-                                            )
-                                            |> Async.AwaitTask
-                                        do!
-                                            stdin.WriteAsync(
-                                                content.Serialize
-                                                    (Some tool.name)
-                                                    None
-                                            )
-                                            |> Async.AwaitTask
+                                            let printToolCall =
+                                                Event.ReceivedResponse $"\n> [{tool.name}] called w/ ```{schemaProcessed}```"
+                                            do!
+                                                stdin.WriteAsync(
+                                                    printToolCall.Serialize
+                                                        None
+                                                        None
+                                                )
+                                                |> Async.AwaitTask
+                                            do!
+                                                stdin.WriteAsync(
+                                                    content.Serialize
+                                                        (Some tool.name)
+                                                        None
+                                                )
+                                                |> Async.AwaitTask
 
-                                        do! stdin.FlushAsync() |> Async.AwaitTask
+                                            do! stdin.FlushAsync() |> Async.AwaitTask
 
-                                        return
-                                            { acc with
-                                                Tool = None, ""
-                                                Response =
-                                                    JarvisToolResponse.Create schema latestTextOutput tool
-                                                    |> (fun x -> (Some x, Some toolResponseUser))
-                                                    |> ChatContent.Tool }
+                                            return
+                                                { acc with
+                                                    Tool = None, ""
+                                                    QdrantToolCallCountInt = acc.QdrantToolCallCountInt + 1
+                                                    Response =
+                                                        JarvisToolResponse.Create schema latestTextOutput tool
+                                                        |> (fun x -> Some x, Some toolResponseUser)
+                                                        |> ChatContent.Tool }
+                                        | None -> return acc
                                     | None -> return acc
-                                | None -> return acc
                         })
                     { Response = ChatContent.Text ""
+                      QdrantToolCallCountInt = 0
                       Tool = None, "" }
 
             stdin.Close()
@@ -427,7 +435,7 @@ let main argv =
         let initially =
             { Message = You(Explicit(ChatContent.Text ""))
               Conversation = List.Empty
-              WithLogging = false
+              WithLogging = true
               McpServerTools =
                 mcpServers
                 |> Option.map (fun x -> x |> Array.map snd)

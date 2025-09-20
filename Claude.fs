@@ -11,7 +11,7 @@ open System.IO
 open System.Reflection
 open System.Text.Json.Serialization
 
-let key = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY")
+let key = Environment.GetEnvironmentVariable "JARVIS_ANTHROPIC_API_KEY"
 
 type PropertyMetadata =
     { ``type``: string
@@ -179,9 +179,9 @@ let parse (line: string) =
             let start = JsonSerializer.Deserialize<ContentBlockStart>(data, jsonOptions)
 
             // printfn "start %A" start
-            let event = 
+            let event =
                 match start.content_block with
-                | ContentBlock.Tool tool -> 
+                | ContentBlock.Tool tool ->
                     RequiresTool tool
                 | ContentBlock.Text data ->
                     ReceivedResponse ""

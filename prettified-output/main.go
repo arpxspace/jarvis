@@ -38,6 +38,8 @@ type MarkdownRenderer struct {
 	height       int
 	width        int
 	contentMutex *sync.Mutex
+	ready        bool
+	pagerHeight  int // Fixed height for inline pager
 
 	// Spinner stuff
 	spinner      spinner.Model
@@ -48,6 +50,20 @@ type MarkdownRenderer struct {
 	eventLabel string
 }
 
+var (
+	titleStyle = func() lipgloss.Style {
+		b := lipgloss.RoundedBorder()
+		b.Right = "├"
+		return lipgloss.NewStyle().BorderStyle(b).Padding(0, 1)
+	}()
+
+	infoStyle = func() lipgloss.Style {
+		b := lipgloss.RoundedBorder()
+		b.Left = "┤"
+		return titleStyle.BorderStyle(b)
+	}()
+)
+
 func NewMarkdownRenderer() (*MarkdownRenderer, error) {
 	gr, err := glamour.NewTermRenderer(
 		glamour.WithEnvironmentConfig(),
@@ -57,7 +73,11 @@ func NewMarkdownRenderer() (*MarkdownRenderer, error) {
 		return nil, err
 	}
 
-	vp := viewport.New(0, 0)
+	// Fixed dimensions for inline pager
+	const pagerWidth = 80
+	const pagerHeight = 15
+
+	vp := viewport.New(pagerWidth, pagerHeight-3) // -3 for header and footer
 	vp.GotoBottom()
 
 	s := spinner.New()
@@ -73,6 +93,9 @@ func NewMarkdownRenderer() (*MarkdownRenderer, error) {
 		lipgloss:     lipgloss.NewRenderer(os.Stdout),
 		contentMutex: &sync.Mutex{},
 		spinner:      s,
+		width:        pagerWidth,
+		pagerHeight:  pagerHeight,
+		ready:        true,
 		// Default text for spinner
 		spinnerLabel: "Processing...",
 	}, nil
@@ -86,11 +109,6 @@ func (r *MarkdownRenderer) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch m := msg.(type) {
-	case tea.WindowSizeMsg:
-		r.width, r.height = m.Width, m.Height
-		r.viewport.Width = m.Width
-		r.viewport.Height = m.Height
-
 	case StreamContent:
 		r.appendContent(string(m))
 		// Update the viewport after appending content
@@ -116,12 +134,10 @@ func (r *MarkdownRenderer) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Update the viewport if needed
-	if r.viewportNeeded() {
-		var vpCmd tea.Cmd
-		r.viewport, vpCmd = r.viewport.Update(msg)
-		cmds = append(cmds, vpCmd)
-	}
+	// Handle keyboard and mouse events in the viewport (for scrolling)
+	var vpCmd tea.Cmd
+	r.viewport, vpCmd = r.viewport.Update(msg)
+	cmds = append(cmds, vpCmd)
 
 	// Update spinner
 	var spinCmd tea.Cmd
@@ -133,26 +149,48 @@ func (r *MarkdownRenderer) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // Render the view
 func (r *MarkdownRenderer) View() string {
-	// If you want to show both the current event and the tool name:
-	// e.g. "Constructing tool [my-tool]"
-	// Or you can show just the event label; it’s up to you
+	if !r.ready {
+		return "\n  Initializing..."
+	}
+	return fmt.Sprintf("%s\n%s\n%s", r.headerView(), r.viewport.View(), r.footerView())
+}
+
+func (r *MarkdownRenderer) headerView() string {
+	title := titleStyle.Render("Jarvis")
+	line := strings.Repeat("─", max(0, r.width-lipgloss.Width(title)))
+	return lipgloss.JoinHorizontal(lipgloss.Center, title, line)
+}
+
+func (r *MarkdownRenderer) footerView() string {
+	// Left side: spinner with status
 	combinedLabel := r.eventLabel
 	if r.toolName != "" {
 		combinedLabel += " [" + r.toolName + "]"
 	}
 	if combinedLabel == "" {
-		combinedLabel = "Loading..."
+		combinedLabel = "Ready"
 	}
 
-	spinnerView := fmt.Sprintf("%s %s",
+	spinnerStatus := fmt.Sprintf("%s %s",
 		r.spinner.View(),
 		lipgloss.NewStyle().Italic(true).Render(combinedLabel),
 	)
 
-	if r.viewportNeeded() {
-		return r.viewport.View() + "\n" + spinnerView
+	// Right side: scroll percentage
+	info := infoStyle.Render(fmt.Sprintf("%3.f%%", r.viewport.ScrollPercent()*100))
+
+	// Calculate line width between spinner and percentage
+	usedWidth := lipgloss.Width(spinnerStatus) + lipgloss.Width(info)
+	line := strings.Repeat("─", max(0, r.width-usedWidth))
+
+	return lipgloss.JoinHorizontal(lipgloss.Left, spinnerStatus, line, info)
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
 	}
-	return r.rendered + "\n" + spinnerView
+	return b
 }
 
 func (r *MarkdownRenderer) appendContent(s string) {
@@ -180,12 +218,8 @@ func (r *MarkdownRenderer) updateViewportCmd() tea.Msg {
 	r.rendered = rendered + "\n"
 	r.height = lipgloss.Height(r.rendered)
 
-	if r.width > 0 {
-		truncated := r.lipgloss.NewStyle().MaxWidth(r.width).Render(r.rendered)
-		r.viewport.SetContent(truncated)
-	} else {
-		r.viewport.SetContent(r.rendered)
-	}
+	truncated := r.lipgloss.NewStyle().MaxWidth(r.width).Render(r.rendered)
+	r.viewport.SetContent(truncated)
 
 	if oldHeight < r.height && wasAtBottom {
 		r.viewport.GotoBottom()
@@ -203,7 +237,8 @@ func RunRenderer(input io.Reader) error {
 		return fmt.Errorf("failed to create renderer: %w", err)
 	}
 
-	p := tea.NewProgram(renderer)
+	// Create program without alt screen for inline mode
+	p := tea.NewProgram(renderer, tea.WithoutSignals())
 
 	// Decode JSON objects in a goroutine as they arrive
 	go func() {
@@ -212,7 +247,6 @@ func RunRenderer(input io.Reader) error {
 		for {
 			var data InputData
 			// Read one JSON object from the stream
-			// println(input)
 			if err := dec.Decode(&data); err != nil {
 				if err == io.EOF {
 					// End of stream
